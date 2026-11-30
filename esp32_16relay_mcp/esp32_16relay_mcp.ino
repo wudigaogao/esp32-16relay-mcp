@@ -10,7 +10,7 @@
 
 /*
   板子类型：esp32
-  作者：高月翔
+  作者：高高
   淘宝店铺：https://mtools.taobao.com
   旺旺：亲亲雨甄
   开发板：ESP32 Dev Module
