@@ -1,3 +1,4 @@
+// 版本：V1.0.2
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
@@ -17,9 +18,8 @@
   烧写模式：QIO
   编程环境：ESP32核心2.0.17版本
   分区表：需选择含 SPIFFS/LittleFS 的分区（如 "Default 4MB with spiffs"）
-  版本：V33.0.0  LittleFS存储 + WiFi重试兜底 + 异步扫描 + SandColor UI
 */
-#define FIRMWARE_VERSION "V33.0.0"
+#define FIRMWARE_VERSION "V1.0.2"
 
 #define ch1  25
 #define ch2  33
@@ -87,7 +87,7 @@ String cfg_wifi_ssid = "";
 String cfg_wifi_pwd  = "";
 String cfg_mcp_token = "";
 String boardSuffix = "01";
-uint8_t cfg_wifi_retry = 3;   // 0=只连WiFi不兜底; >0=尝试N次后进AP兜底
+uint8_t cfg_wifi_retry = 0;   // 0=只连WiFi不兜底; >0=尝试N次后进AP兜底
 String apSSID = "";
 
 // 运行期 WiFi 重连状态机
@@ -160,7 +160,7 @@ bool loadConfig()
     cfg_wifi_ssid = doc["ssid"]      | "";
     cfg_wifi_pwd  = doc["pwd"]       | "";
     cfg_mcp_token = doc["token"]     | "";
-    int r = doc["wifiRetry"] | 3;
+    int r = doc["wifiRetry"] | 0;
     if(r < 0) r = 0; if(r > 20) r = 20;
     cfg_wifi_retry = (uint8_t)r;
     Serial.println("已加载配置: boardId=" + boardSuffix + " wifiRetry=" + String(cfg_wifi_retry));
@@ -549,7 +549,7 @@ input:focus,select:focus{outline:none;border-color:var(--c-primary-900);box-shad
     </div>
     <div class="field">
       <label class="field-lb">连接失败重试次数<span class="tip">0 = 只连 WiFi 不开放热点；1~20 = 失败 N 次后开放热点兜底</span></label>
-      <input type="number" id="retryInput" min="0" max="20" value="3">
+      <input type="number" id="retryInput" min="0" max="20" value="0">
     </div>
     <button class="btn btn--blue" id="saveBtn" disabled>保存并重启</button>
     <button class="btn btn--danger" id="exitBtn" style="margin-top:10px">退出配网模式</button>
@@ -581,7 +581,7 @@ async function loadCfg(){
     const res=await fetch('/getconfig');const cfg=await res.json();
     document.getElementById('boardSel').value=cfg.boardId||'01';
     document.getElementById('ssidInput').value=cfg.ssid||'';
-    document.getElementById('retryInput').value=(cfg.wifiRetry!==undefined)?cfg.wifiRetry:3;
+    document.getElementById('retryInput').value=(cfg.wifiRetry!==undefined)?cfg.wifiRetry:0;
     hasPwd=!!cfg.hasPwd;hasToken=!!cfg.hasToken;
     if(hasPwd)maskSaved('pwdInput');       // 已存密码：只显示星号，不回读真实值
     if(hasToken)maskSaved('tokenInput');   // 已存 Token：只显示星号，不回读真实值
@@ -1264,7 +1264,7 @@ void startAP()
  * 功能：恢复出厂设置，清空 WiFi、MCP、板号与通道名称并重启。
  * 参数：无
  * 返回：无（函数内部直接重启，不会返回）
- * 说明：板子序号回到 01，重试次数回到默认 3 次，通道名回到第一路~第十六路；
+ * 说明：板子序号回到 01，重试次数回到默认 0 次，通道名回到第一路~第十六路；
  *       重启后 WiFi 与 Token 为空，会自动进入 AP 配网模式。
  */
 void factoryReset()
@@ -1274,7 +1274,7 @@ void factoryReset()
     cfg_wifi_pwd   = "";
     cfg_mcp_token  = "";
     boardSuffix    = "01";
-    cfg_wifi_retry = 3;
+    cfg_wifi_retry = 0;
     saveConfig();
     for(int i=0;i<16;i++) chName[i] = defaultChName[i];
     saveNames();
