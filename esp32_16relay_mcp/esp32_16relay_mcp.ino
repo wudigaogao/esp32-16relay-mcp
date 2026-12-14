@@ -1,4 +1,4 @@
-// 版本：V1.0.2
+// 版本：V1.0.3
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
@@ -19,7 +19,7 @@
   编程环境：ESP32核心2.0.17版本
   分区表：需选择含 SPIFFS/LittleFS 的分区（如 "Default 4MB with spiffs"）
 */
-#define FIRMWARE_VERSION "V1.0.2"
+#define FIRMWARE_VERSION "V1.0.3"
 
 #define ch1  25
 #define ch2  33
@@ -161,6 +161,8 @@ bool loadConfig()
     cfg_wifi_pwd  = doc["pwd"]       | "";
     cfg_mcp_token = doc["token"]     | "";
     int r = doc["wifiRetry"] | 0;
+    // 旧配置没有迁移标记且仍为默认3时，自动改为0；后续保存的新设置不受影响
+    if(!doc["retryDefaultMigrated"].as<bool>() && r == 3) r = 0;
     if(r < 0) r = 0; if(r > 20) r = 20;
     cfg_wifi_retry = (uint8_t)r;
     Serial.println("已加载配置: boardId=" + boardSuffix + " wifiRetry=" + String(cfg_wifi_retry));
@@ -180,6 +182,7 @@ bool saveConfig()
     doc["pwd"]       = cfg_wifi_pwd;
     doc["token"]     = cfg_mcp_token;
     doc["wifiRetry"] = cfg_wifi_retry;
+    doc["retryDefaultMigrated"] = true;
     File f = LittleFS.open("/config.json", "w");
     if(!f){ Serial.println("写入 config.json 失败"); return false; }
     serializeJson(doc, f);
