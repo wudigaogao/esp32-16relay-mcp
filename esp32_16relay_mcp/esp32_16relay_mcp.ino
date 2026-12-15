@@ -1,4 +1,3 @@
-// 版本：V1.0.3
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
@@ -16,10 +15,11 @@
   旺旺：亲亲雨甄
   开发板：ESP32 Dev Module
   烧写模式：QIO
-  编程环境：ESP32核心2.0.17版本
+  编程环境：推荐 ESP32 Arduino 核心 3.x
   分区表：需选择含 SPIFFS/LittleFS 的分区（如 "Default 4MB with spiffs"）
+  版本：V16.1.5  LittleFS存储 + WiFi重试兜底 + 同步扫描 + SandColor UI，重试次数默认 0，适配 ESP32 Arduino 核心 3.x，控制页减负 + 复位来源诊断 + 热点防闪断，控制页去掉页脚
 */
-#define FIRMWARE_VERSION "V1.0.3"
+#define FIRMWARE_VERSION "V16.1.5"
 
 #define ch1  25
 #define ch2  33
@@ -75,6 +75,12 @@ const unsigned long keyHoldTime = 2000;
 const unsigned long factoryHoldTime = 10000;   // 长按 10 秒恢复出厂设置
 bool clearingFlag = false;
 bool factoryFlag = false;
+/* 软件重启来源标记：RTC 内存在软件复位后保留，用于区分“保存配置重启”和“恢复出厂重启” */
+RTC_NOINIT_ATTR uint32_t bootSrcFlag;
+#define BOOTSRC_MAGIC   0x5A5A0000u
+#define BOOTSRC_FACTORY 1u
+#define BOOTSRC_SAVE    2u
+const char* bootSrcText = "";
 
 bool triggerAP = false;
 unsigned long apDelayTimer = 0;
@@ -161,8 +167,6 @@ bool loadConfig()
     cfg_wifi_pwd  = doc["pwd"]       | "";
     cfg_mcp_token = doc["token"]     | "";
     int r = doc["wifiRetry"] | 0;
-    // 旧配置没有迁移标记且仍为默认3时，自动改为0；后续保存的新设置不受影响
-    if(!doc["retryDefaultMigrated"].as<bool>() && r == 3) r = 0;
     if(r < 0) r = 0; if(r > 20) r = 20;
     cfg_wifi_retry = (uint8_t)r;
     Serial.println("已加载配置: boardId=" + boardSuffix + " wifiRetry=" + String(cfg_wifi_retry));
@@ -182,7 +186,6 @@ bool saveConfig()
     doc["pwd"]       = cfg_wifi_pwd;
     doc["token"]     = cfg_mcp_token;
     doc["wifiRetry"] = cfg_wifi_retry;
-    doc["retryDefaultMigrated"] = true;
     File f = LittleFS.open("/config.json", "w");
     if(!f){ Serial.println("写入 config.json 失败"); return false; }
     serializeJson(doc, f);
@@ -556,6 +559,7 @@ input:focus,select:focus{outline:none;border-color:var(--c-primary-900);box-shad
     </div>
     <button class="btn btn--blue" id="saveBtn" disabled>保存并重启</button>
     <button class="btn btn--danger" id="exitBtn" style="margin-top:10px">退出配网模式</button>
+    <div class="foot" id="bootInfo"></div>
     <div class="foot">Mtools.taobao.com</div>
   </div>
 </div>
@@ -585,6 +589,7 @@ async function loadCfg(){
     document.getElementById('boardSel').value=cfg.boardId||'01';
     document.getElementById('ssidInput').value=cfg.ssid||'';
     document.getElementById('retryInput').value=(cfg.wifiRetry!==undefined)?cfg.wifiRetry:0;
+    document.getElementById('bootInfo').textContent='上次复位：'+(cfg.boot||'-')+'；剩余内存：'+(cfg.heap||'-')+' 字节';
     hasPwd=!!cfg.hasPwd;hasToken=!!cfg.hasToken;
     if(hasPwd)maskSaved('pwdInput');       // 已存密码：只显示星号，不回读真实值
     if(hasToken)maskSaved('tokenInput');   // 已存 Token：只显示星号，不回读真实值
@@ -688,28 +693,40 @@ h2{font-size:20px;font-weight:700;color:var(--c-text-1);text-align:center;letter
       <button class="btn btn--secondary" onclick="location.href='/rename'">修改名称</button>
       <button class="btn btn--secondary" onclick="location.href='/'">返回配网页</button>
     </div>
-    <div class="foot">Mtools.taobao.com</div>
   </div>
 </div>
 <script>
 let cur=[];
-function refresh(){
-  fetch('/getstate').then(r=>r.json()).then(d=>{
-    cur=d;const g=document.getElementById('grid');g.innerHTML='';
-    for(let i=0;i<16;i++){
-      const ch=i+1;const b=document.createElement('button');
-      b.className='ch-btn'+(d[i].state?' on':'');
-      b.innerHTML='<span class="road">通道 '+ch+'</span>'+d[i].name+'<br>'+(d[i].state?'开':'关');
-      b.onclick=()=>setCh(ch,!d[i].state);
-      g.appendChild(b);
-    }
-  }).catch(e=>{console.log('刷新失败',e);});
+function buildGrid(){
+  const g=document.getElementById('grid');g.innerHTML='';
+  for(let i=0;i<16;i++){
+    const b=document.createElement('button');b.className='ch-btn';
+    b.onclick=()=>setCh(i+1,!cur[i].state);
+    g.appendChild(b);
+  }
 }
-function setCh(ch,st){fetch('/set?ch='+ch+'&st='+(st?1:0)).then(refresh).catch(()=>refresh());}
-function allOn(){fetch('/all?st=1').then(refresh).catch(()=>refresh());}
-function allOff(){fetch('/all?st=0').then(refresh).catch(()=>refresh());}
+function paint(i,d,on){
+  const b=document.getElementById('grid').children[i];if(!b)return;
+  const html='<span class="road">通道 '+(i+1)+'</span>'+d[i].name+'<br>'+(on?'开':'关');
+  if(b._h!==html){b._h=html;b.className='ch-btn'+(on?' on':'');b.innerHTML=html;}
+}
+function render(d){
+  cur=d;const g=document.getElementById('grid');
+  if(g.children.length!==16)buildGrid();
+  for(let i=0;i<16;i++)paint(i,d,!!d[i].state);
+}
+function refresh(){
+  fetch('/getstate').then(r=>r.json()).then(render).catch(()=>{});
+}
+function setCh(ch,st){
+  const on=!!st;
+  if(cur[ch-1]){cur[ch-1].state=on;paint(ch-1,cur,on);}
+  fetch('/set?ch='+ch+'&st='+(on?1:0)).catch(()=>{});
+}
+function allOn(){fetch('/all?st=1').then(()=>{for(let i=0;i<16;i++){if(cur[i])cur[i].state=true;paint(i,cur,true);}}).catch(()=>{});}
+function allOff(){fetch('/all?st=0').then(()=>{for(let i=0;i<16;i++){if(cur[i])cur[i].state=false;paint(i,cur,false);}}).catch(()=>{});}
 refresh();
-setInterval(refresh,2000);
+setInterval(refresh,5000);
 </script>
 </body>
 </html>
@@ -840,10 +857,34 @@ void handleRenamePage()    { sendNoCache("text/html", htmlRename); }
  * 返回：无
  * 说明：WiFi 密码和 MCP Token 属于敏感配置，不通过此接口回读。
  */
+/**
+ * 功能：把本次开机的复位原因转成中文说明。
+ * 参数：无
+ * 返回：复位原因文字。
+ */
+const char* resetReasonText() {
+    switch(esp_reset_reason()) {
+        case ESP_RST_POWERON:   return "上电复位";
+        case ESP_RST_EXT:       return "外部复位";
+        case ESP_RST_SW:        return "软件重启";
+        case ESP_RST_PANIC:     return "异常崩溃";
+        case ESP_RST_INT_WDT:   return "中断看门狗";
+        case ESP_RST_TASK_WDT:  return "任务看门狗";
+        case ESP_RST_WDT:       return "看门狗";
+        case ESP_RST_DEEPSLEEP: return "深睡唤醒";
+        case ESP_RST_BROWNOUT:  return "电压跌落";
+        default:                return "未知";
+    }
+}
+
 void handleGetConfig()
 {
     DynamicJsonDocument doc(1024);
     doc["boardId"]   = boardSuffix;
+    String bootStr = resetReasonText();
+    bootStr += bootSrcText;
+    doc["boot"]      = bootStr;
+    doc["heap"]      = ESP.getFreeHeap();
     doc["ssid"]      = cfg_wifi_ssid;
     doc["wifiRetry"] = cfg_wifi_retry;
     // 只告诉前端“是否已存”，不回读真实内容；前端据此在输入框显示星号占位
@@ -897,6 +938,7 @@ void handleSave()
     saveConfig();
 
     webServer.send(200, "application/json", "{\"ok\":true}");
+    bootSrcFlag = BOOTSRC_MAGIC | BOOTSRC_SAVE;
     delay(600);
     LittleFS.end();
     ESP.restart();
@@ -960,7 +1002,7 @@ void handleAll()
  */
 void handleGetState()
 {
-    DynamicJsonDocument doc(2048);
+    DynamicJsonDocument doc(4096);
     JsonArray arr = doc.to<JsonArray>();
     for(int i=0;i<16;i++){
         JsonObject o = arr.createNestedObject();
@@ -986,10 +1028,20 @@ void handleScan()
     }
     scanReady = false; scanCount = 0; scanRunning = false;
     WiFi.scanDelete();
-    int8_t ret = WiFi.scanNetworks(true, true);   // 异步扫描，不阻塞
-    scanRunning = (ret == WIFI_SCAN_RUNNING);
-    Serial.print("启动异步扫描:"); Serial.println(scanRunning ? "进行中" : "失败");
-    webServer.send(200, "application/json", scanRunning ? "{\"ok\":true}" : "{\"ok\":false}");
+    // AP 模式下异步扫描偶发失败，改为同步扫描（每信道 120ms），结果稳定
+    int n = WiFi.scanNetworks(false, true, false, 120);
+    if(n > 0){
+        scanCount = (uint8_t)(n > MAX_SCAN ? MAX_SCAN : n);
+        for(uint8_t i = 0; i < scanCount; i++){
+            scanSsids[i] = WiFi.SSID(i);
+            scanRssis[i] = WiFi.RSSI(i);
+            scanEncs[i]  = WiFi.encryptionType(i);
+        }
+    }
+    scanReady = true;
+    WiFi.scanDelete();
+    Serial.print("扫描完成，共 "); Serial.println(scanCount);
+    webServer.send(200, "application/json", (n >= 0) ? "{\"ok\":true}" : "{\"ok\":false}");
 }
 
 /**
@@ -1238,6 +1290,7 @@ void processScan()
  */
 void startAP()
 {
+    if(isAPMode) return;        // 已在配网模式：不再重复关/开热点，避免热点闪断导致页面掉线
     Serial.println("===== 进入配网模式 =====");
     stopNetworkServices();
     flashLedQuick();
@@ -1282,6 +1335,7 @@ void factoryReset()
     for(int i=0;i<16;i++) chName[i] = defaultChName[i];
     saveNames();
     flashLedQuick();           // 快闪提示已清除
+    bootSrcFlag = BOOTSRC_MAGIC | BOOTSRC_FACTORY;
     delay(300);
     LittleFS.end();
     ESP.restart();
@@ -1298,8 +1352,15 @@ void factoryReset()
 void setup()
 {
     Serial.begin(115200);
+    // 读取并清除上次软件重启的来源标记（RTC 内存在软件复位后仍保留）
+    uint32_t bf = bootSrcFlag;
+    bootSrcFlag = 0;
+    if((bf & 0xFFFF0000u) == BOOTSRC_MAGIC) {
+        if((bf & 0xFFu) == BOOTSRC_FACTORY)     bootSrcText = "，恢复出厂后重启";
+        else if((bf & 0xFFu) == BOOTSRC_SAVE)   bootSrcText = "，保存配置后重启";
+    }
     Serial.println("----------------------------------------");
-    Serial.println("16路继电器 MCP外设 " FIRMWARE_VERSION "｜LittleFS + WiFi重试兜底 + 异步扫描 + SandColor UI");
+    Serial.println("16路继电器 MCP外设 " FIRMWARE_VERSION "｜LittleFS + WiFi重试兜底 + 同步扫描 + SandColor UI");
     Serial.println("----------------------------------------");
     pinMode(KEY_CLR, INPUT_PULLUP);
 
@@ -1364,7 +1425,16 @@ void loop()
     }
 
     // 长按 IO0 两秒进配网，长按十秒恢复出厂设置
-    if(digitalRead(KEY_CLR) == LOW)
+    // keyArmed：开机后必须先见到一次松开（HIGH）才允许计时，防止 GPIO0 被外部电路持续拉低导致误恢复出厂
+    static bool keyArmed = false;
+    if(digitalRead(KEY_CLR) == HIGH)
+    {
+        keyArmed = true;
+        keyPressStart = 0;
+        clearingFlag = false;
+        factoryFlag = false;
+    }
+    else if(keyArmed)
     {
         if(keyPressStart == 0) keyPressStart = millis();
         unsigned long heldMs = millis() - keyPressStart;
@@ -1379,10 +1449,6 @@ void loop()
             Serial.println("长按IO0，进入配网");
             startAP();
         }
-    } else {
-        keyPressStart = 0;
-        clearingFlag = false;
-        factoryFlag = false;
     }
 
     if(isAPMode)
